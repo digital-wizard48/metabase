@@ -11,7 +11,8 @@
    [metabase.collections.models.collection :as collection]
    [metabase.models.interface :as mi]
    [metabase.test :as mt]
-   [metabase.util :as u]))
+   [metabase.util :as u]
+   [toucan2.core :as t2]))
 
 (use-fixtures :once #'semantic.tu/once-fixture)
 
@@ -484,14 +485,18 @@
                                                       :schedule "0 0 0 * * *"
                                                       :state "initial"
                                                       :creator_id (mt/user->id :rasta)}]
-        (let [indexed-entity-docs [{:id (str (:id model-index-1) ":123")
-                                    :model "indexed-entity"
-                                    :content "Test Entity 1"}
-                                   {:id (str (:id model-index-2) ":456")
-                                    :model "indexed-entity"
-                                    :content "Test Entity 2"}
-                                   {:id "invalid:789"
-                                    :model "indexed-entity"
+        (let [indexed-entity-docs [{:id            (str (:id model-index-1) ":123")
+                                    :model         "indexed-entity"
+                                    :model_id      (:id model-1)
+                                    :collection_id coll-id
+                                    :content       "Test Entity 1"}
+                                   {:id            (str (:id model-index-2) ":456")
+                                    :model         "indexed-entity"
+                                    :model_id      (:id model-2)
+                                    :collection_id coll-id
+                                    :content       "Test Entity 2"}
+                                   {:id      "invalid:789"
+                                    :model   "indexed-entity"
                                     :content "Invalid Entity"}]]
 
           (testing "returns all entities when user can read all parent cards"
@@ -515,13 +520,10 @@
           (testing "handles empty input"
             (is (= [] (#'semantic.index/filter-can-read-indexed-entity []))))
 
-          (testing "handles invalid entity IDs"
-            (let [invalid-only-docs [{:id "invalid:789" :model "indexed-entity" :content "Invalid"}]]
-              (is (= [] (#'semantic.index/filter-can-read-indexed-entity invalid-only-docs)))))
-
-          (testing "handles non-existent model indexes"
-            (let [non-existent-docs [{:id "99999:123" :model "indexed-entity" :content "Non-existent"}]]
-              (is (= [] (#'semantic.index/filter-can-read-indexed-entity non-existent-docs))))))))))
+          (testing "filters out docs without model_id (invalid IDs, non-existent indexes)"
+            (let [invalid-only-docs [{:id "invalid:789" :model "indexed-entity" :content "Invalid"}
+                                     {:id "99999:123" :model "indexed-entity" :content "Non-existent"}]]
+              (is (= [] (#'semantic.index/filter-can-read-indexed-entity invalid-only-docs))))))))))
 
 (deftest to-boolean-test
   (testing "to-boolean function correctly converts various input types to booleans"
@@ -612,7 +614,9 @@
                    :embeddable_text "Antarctic wildlife"
                    :legacy_input {:id (str (:id model-index-1) ":1234")
                                   :name "Antarctic wildlife"
-                                  :model "indexed-entity"}
+                                  :model "indexed-entity"
+                                  :model_id (:id model-1)
+                                  :collection_id coll-id}
                    :metadata {:title "Antarctic wildlife"}}]]
         (with-open [_ (semantic.tu/open-temp-index!)]
           (testing "indexed-entity can be inserted into index"
@@ -627,3 +631,36 @@
                      (-> (semantic.tu/query-index {:search-string "Antarctic wildlife"})
                          first
                          (select-keys [:id :name :model])))))))))))
+
+(deftest docs->permission-instances-strict-map-test
+  (let [docs->permission-instances @#'semantic.index/docs->permission-instances]
+    (testing "Mapped models produce strict instances with correct model and passing can-read?"
+      (mt/with-test-user :crowberto
+        (are [t2-model docs]
+             (let [instances (docs->permission-instances t2-model docs)]
+               (and (= (count docs) (count instances))
+                    (every? #(= t2-model (t2/model %)) instances)
+                    (every? mi/can-read? instances)))
+          :model/Card       [{:id 1 :collection_id nil}
+                             {:id 2 :collection_id nil}]
+          :model/Dashboard  [{:id 1 :collection_id nil}]
+          :model/Collection [{:id 1 :collection_type nil}]
+          :model/Database   [{:id (mt/id)}]
+          :model/Table      [{:id (mt/id :orders) :database_id (mt/id) :is_published nil :collection_id nil}]
+          :model/Measure    [{:id 999 :database_id (mt/id) :table_id (mt/id :orders)}])))
+
+    (testing "Measure instances have pre-populated :table from search doc fields"
+      (mt/with-test-user :crowberto
+        (let [instances (docs->permission-instances :model/Measure
+                                                    [{:id 999 :database_id (mt/id) :table_id (mt/id :orders)}])]
+          (is (= {:db_id (mt/id) :id (mt/id :orders)}
+                 (:table (first instances)))))))
+
+    (testing "Unmapped models fall through to t2/select"
+      (mt/with-test-user :crowberto
+        (mt/with-temp [:model/Segment segment {:name       "Test Segment"
+                                               :table_id   (mt/id :orders)
+                                               :definition {:filter [:> [:field (mt/id :orders :total) nil] 100]}}]
+          (let [instances (docs->permission-instances :model/Segment [{:id (:id segment)}])]
+            (is (= 1 (count instances)))
+            (is (= :model/Segment (t2/model (first instances))))))))))

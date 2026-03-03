@@ -11,6 +11,7 @@
    [metabase-enterprise.semantic-search.embedding :as embedding]
    [metabase-enterprise.semantic-search.scoring :as scoring]
    [metabase-enterprise.semantic-search.settings :as semantic-settings]
+   [metabase-enterprise.semantic-search.util :as semantic.u]
    [metabase.analytics.core :as analytics]
    [metabase.models.interface :as mi]
    [metabase.search.config :as search.config]
@@ -646,48 +647,88 @@
   (update row :metadata decode-pgobject))
 
 (defn- filter-can-read-indexed-entity
-  "Check permissions for indexed entities by resolving to their parent model / card"
+  "Check permissions for indexed entities by checking if the user can read the parent Card.
+
+  The indexed-entity search doc already carries the parent Card's `:model_id` and `:collection_id` (via joins through
+  ModelIndex → Card → Collection in the search spec), so we can build a lightweight Card instance directly from the
+  doc without any DB fetches."
   [indexed-entity-docs]
-  (let [->model-index-id #(-> % :id search/indexed-entity-id->model-index-id)
-        model-index-ids (into #{} (map ->model-index-id indexed-entity-docs))
-        model-indexes (when (seq model-index-ids)
-                        (t2/select :model/ModelIndex :id [:in model-index-ids]))
-        index-id->card (when (seq model-indexes)
-                         (let [card-ids    (map :model_id model-indexes)
-                               cards       (t2/select :model/Card :id [:in card-ids])
-                               cards-by-id (u/index-by :id cards)]
-                           (into {}
-                                 (map (fn [model-index]
-                                        [(:id model-index) (get cards-by-id (:model_id model-index))])
-                                      model-indexes))))]
-    (filterv (fn [doc]
-               (when-let [model-index-id (-> doc ->model-index-id)]
-                 (when-let [parent-card (get index-id->card model-index-id)]
-                   (mi/can-read? parent-card))))
-             indexed-entity-docs)))
+  (filterv (fn [doc]
+             (when-let [model-id (:model_id doc)]
+               (mi/can-read? (semantic.u/strict-instance :model/Card
+                                                         {:id            model-id
+                                                          :collection_id (:collection_id doc)}))))
+           indexed-entity-docs))
+
+(def ^:private perms-data-mapping
+  "Configuration for building lightweight permission-check instances from search index documents, keyed by Toucan2 model.
+
+  Each entry maps a Toucan2 model to a function that extracts the minimal data needed for `mi/can-read?` from a search
+  document. Models not present here fall through to a full `t2/select` from the application database.
+
+  This avoids fetching full model instances (and triggering expensive after-select hooks like Card query normalization)
+  when only a handful of fields are needed for permission checks.
+
+  Models NOT mapped here and why:
+  - Segment: `can-read?` delegates to Table's `can-read?` which needs `:is_published` and `:collection_id` on the
+    Table — these aren't available in the Segment search doc. Pre-populating with defaults would silently give wrong
+    results for users who access tables only via published-collection permissions.
+  - Action: `perms-objects-set` does `(t2/select-one :model/Card :id (:model_id instance))` internally, so even a
+    StrictMap Action would still trigger a DB fetch.
+  - Transform: `can-read?` calls `source-tables-readable?` which inspects the transform's `:source` map and fetches
+    Databases/Tables from the DB — too complex to replicate from search doc data."
+  {:model/Card       (fn [doc] {:id (:id doc) :collection_id (:collection_id doc)})
+   :model/Dashboard  (fn [doc] {:id (:id doc) :collection_id (:collection_id doc)})
+   :model/Document   (fn [doc] {:id (:id doc) :collection_id (:collection_id doc)})
+   :model/Collection (fn [doc] {:id            (:id doc)
+                                :namespace     nil
+                                :type          (:collection_type doc)
+                                :metabase.collections.models.collection.root/is-root? false})
+   :model/Database   (fn [doc] {:id (:id doc)})
+   :model/Table      (fn [doc] {:id            (:id doc)
+                                :db_id         (:database_id doc)
+                                :is_published  (:is_published doc)
+                                :collection_id (:collection_id doc)})
+   ;; Measure's can-read? checks (:table instance) first, then only accesses (:db_id table) and (u/the-id table).
+   :model/Measure    (fn [doc] {:id    (:id doc)
+                                :table {:db_id (:database_id doc)
+                                        :id    (:table_id doc)}})})
+
+(defn- docs->permission-instances
+  "Build lightweight permission-check instances for a group of documents sharing the same `t2-model`.
+
+  If [[perms-data-mapping]] has an entry for the model, wraps each document's extracted data in a
+  [[semantic.u/strict-instance]] — a Toucan2 instance backed by a StrictMap that throws on access to unexpected keys.
+
+  Models without a mapping fall back to a full `t2/select` from the application database."
+  [t2-model docs]
+  (if-let [extract-fn (get perms-data-mapping t2-model)]
+    (mapv (fn [doc] (semantic.u/strict-instance t2-model (extract-fn doc))) docs)
+    (t2/select t2-model :id [:in (map :id docs)])))
 
 (defn- filter-read-permitted
   "Returns only those documents in `docs` whose corresponding t2 instances pass an mi/can-read? check for the bound api user."
   [docs]
-  (let [timer (u/start-timer)
-        doc->t2-model (fn [doc] (:model (search/spec (:model doc))))
-        {indexed-entities true regular-docs false} (group-by #(= "indexed-entity" (:model %)) docs)
-        other-docs (for [[t2-model docs] (group-by doc->t2-model regular-docs)
-                         t2-instance (t2/select t2-model :id [:in (map :id docs)])]
-                     t2-instance)
-        permitted-entities (filter-can-read-indexed-entity indexed-entities)
-        doc->t2 (comp (u/index-by (juxt :id t2/model) other-docs)
-                      (juxt :id doc->t2-model))
-        result (into
-                (filterv (fn [doc] (some-> doc doc->t2 mi/can-read?)) regular-docs)
-                permitted-entities)
-        time-ms (u/since-ms timer)]
+  (let [timer                    (u/start-timer)
+        doc->t2-model            (fn [doc] (:model (search/spec (:model doc))))
+        {indexed-entities true
+         regular-docs     false} (group-by #(= "indexed-entity" (:model %)) docs)
+        other-docs               (for [[t2-model docs] (group-by doc->t2-model regular-docs)
+                                       t2-instance     (docs->permission-instances t2-model docs)]
+                                   t2-instance)
+        permitted-entities       (filter-can-read-indexed-entity indexed-entities)
+        doc->t2                  (comp (u/index-by (juxt :id t2/model) other-docs)
+                                       (juxt :id doc->t2-model))
+        result                   (into
+                                  (filterv (fn [doc] (some-> doc doc->t2 mi/can-read?)) regular-docs)
+                                  permitted-entities)
+        time-ms                  (u/since-ms timer)]
 
-    (log/debug "Permission filtering" {:before-count (count docs)
-                                       :after-count (count result)
+    (log/debug "Permission filtering" {:before-count           (count docs)
+                                       :after-count            (count result)
                                        :indexed-entities-count (count indexed-entities)
-                                       :regular-docs-count (count regular-docs)
-                                       :time-ms time-ms})
+                                       :regular-docs-count     (count regular-docs)
+                                       :time-ms                time-ms})
 
     (analytics/inc! :metabase-search/semantic-permission-filter-ms time-ms)
 

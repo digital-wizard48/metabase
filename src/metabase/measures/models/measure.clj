@@ -51,7 +51,8 @@
 
 (defmethod mi/can-read? :model/Measure
   ([instance]
-   (let [table (:table (t2/hydrate instance :table))]
+   (let [table (or (:table instance) ;; so that semantic search's StrictMap works
+                   (:table (t2/hydrate instance :table)))]
      (perms/user-has-permission-for-table?
       api/*current-user-id*
       :perms/manage-table-metadata
